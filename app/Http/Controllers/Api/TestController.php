@@ -14,6 +14,8 @@ use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class TestController extends Controller
 {
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     /**
      * Display a listing of the resource.
      */
@@ -50,7 +52,7 @@ class TestController extends Controller
             $query->whereDate('created_at', '<=', $request->end_date);
         }
 
-        $tests = $query->orderBy('created_at', 'desc')->paginate(15);
+        $tests = $query->orderBy('created_at', 'desc')->paginate($this->perPage($request, 15));
         return response()->json($tests);
     }
 

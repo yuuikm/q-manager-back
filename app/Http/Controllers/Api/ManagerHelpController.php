@@ -12,38 +12,44 @@ use Illuminate\Validation\Rule;
 
 class ManagerHelpController extends Controller
 {
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     public function index(Request $request)
     {
-        $query = ManagerHelp::with('category');
+        $admin = $this->isAdminRequest($request);
 
-        if ($request->has('category_id')) {
-            $query->where('category_id', $request->category_id);
-        }
+        $query = ManagerHelp::query()
+            ->with('category:id,name,slug')
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->when($request->query('category'), fn ($q, $slug) => $q->whereHas('category', fn ($c) => $c->where('slug', $slug)->orWhere('name', $slug)))
+            ->when($request->query('kind') === 'file', fn ($q) => $q->whereNotNull('file_path'))
+            ->when($request->query('kind') === 'video', fn ($q) => $q->whereNull('file_path')->whereNotNull('youtube_url'))
+            ->when($request->query('kind') === 'article', fn ($q) => $q->whereNull('file_path')->whereNull('youtube_url'))
+            ->when($request->query('start_date'), fn ($q, $date) => $q->whereDate('created_at', '>=', $date))
+            ->when($request->query('end_date'), fn ($q, $date) => $q->whereDate('created_at', '<=', $date))
+            ->when($request->query('exclude'), fn ($q, $id) => $q->where('id', '!=', $id));
 
-        if ($request->has('is_active')) {
+        if (!$admin) {
+            $query->where('is_active', true);
+        } elseif ($request->filled('is_active')) {
             $query->where('is_active', $request->boolean('is_active'));
         }
 
-        if ($request->has('search')) {
-            $search = $request->get('search');
-            $query->where(function($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                  ->orWhere('description', 'like', "%{$search}%");
-            });
-        }
+        $this->applySearch($query, $request->query('search'), ['title', 'description']);
+        $this->applySort($query, $request->query('sort'), [
+            'new' => ['created_at', 'desc'],
+            'old' => ['created_at', 'asc'],
+            'title' => ['title', 'asc'],
+        ], 'new');
 
-        if ($request->has('author_id') && $request->author_id) {
-            $query->where('created_by', $request->author_id);
-        }
+        $helps = $query->paginate($this->perPage($request, 15, 50));
+        $helps->getCollection()->transform(function (ManagerHelp $help) {
+            $text = trim(strip_tags((string) $help->description));
+            $help->setAttribute('excerpt', $this->excerpt($help->description));
+            $help->setAttribute('reading_minutes', max(1, (int) round(count(preg_split('/\s+/u', $text, -1, PREG_SPLIT_NO_EMPTY)) / 180)));
+            return $help->makeHidden('description');
+        });
 
-        if ($request->has('start_date') && $request->start_date) {
-            $query->whereDate('created_at', '>=', $request->start_date);
-        }
-        if ($request->has('end_date') && $request->end_date) {
-            $query->whereDate('created_at', '<=', $request->end_date);
-        }
-
-        $helps = $query->orderBy('created_at', 'desc')->paginate(15);
         return response()->json($helps);
     }
 
@@ -91,9 +97,12 @@ class ManagerHelpController extends Controller
         return response()->json($help->load('category'), 201);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $help = ManagerHelp::with('category')->findOrFail($id);
+        $help = ManagerHelp::with('category:id,name,slug')
+            ->when(!$this->isAdminRequest($request), fn ($q) => $q->where('is_active', true))
+            ->findOrFail($id);
+
         return response()->json($help);
     }
 

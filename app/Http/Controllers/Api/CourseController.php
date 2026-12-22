@@ -15,72 +15,59 @@ use Illuminate\Validation\Rule;
 
 class CourseController extends Controller
 {
-    /**
-     * Display a listing of the resource.
-     */
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     public function index(Request $request)
     {
-        $query = Course::with(['author', 'materials', 'tests', 'enrollments', 'category']);
+        $admin = $this->isAdminRequest($request);
+        $columns = ['id', 'title', 'slug', 'description', 'price', 'type', 'featured_image', 'schedule', 'is_published', 'is_featured',
+            'views_count', 'current_students', 'completion_rate', 'created_by', 'category_id', 'created_at', 'updated_at'];
 
-        // Filter by type - handle both single type and array of types
-        if ($request->has('type')) {
-            $typeFilter = $request->get('type');
-            if (is_array($typeFilter)) {
-                // Filter by any of the types in the array
-                $query->where(function($q) use ($typeFilter) {
-                    foreach ($typeFilter as $type) {
-                        $q->orWhereJsonContains('type', $type);
-                    }
-                });
-            } else {
-                // Single type filter
-                $query->whereJsonContains('type', $typeFilter);
-            }
-        }
+        $query = Course::query()
+            ->select($columns)
+            ->with([self::PUBLIC_AUTHOR, 'category:id,name,slug'])
+            ->withCount([
+                'materials' => fn ($q) => $q->where('is_active', true),
+                'tests' => fn ($q) => $q->where('is_active', true),
+                'enrollments',
+            ]);
 
-        // Filter by category
-        if ($request->has('category')) {
-            $query->whereHas('category', function($q) use ($request) {
-                $q->where('name', $request->get('category'));
-            });
-        }
-
-        // For public access, only show published courses by default
-        if (!$request->has('published')) {
-            $query->where('is_published', true);
-        } else {
+        if ($admin && $request->filled('published')) {
             $query->where('is_published', $request->boolean('published'));
+        } elseif (!$admin) {
+            $query->where('is_published', true);
         }
 
-        // Filter by featured status
-        if ($request->has('featured')) {
-            $query->where('is_featured', $request->boolean('featured'));
-        }
-
-        // Search by title or description
-        if ($request->has('search')) {
-            $search = $request->get('search');
-            $query->where(function($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                  ->orWhere('description', 'like', "%{$search}%");
+        $types = array_filter((array) $request->query('type', []));
+        if ($types) {
+            $query->where(function ($q) use ($types) {
+                foreach ($types as $type) {
+                    $q->orWhereJsonContains('type', $type);
+                }
             });
         }
 
-        // Filter by author
-        if ($request->has('author_id') && $request->author_id) {
-            $query->where('created_by', $request->author_id);
-        }
+        $query
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->when($request->query('category'), fn ($q, $name) => $q->whereHas('category', fn ($c) => $c->where('name', $name)->orWhere('slug', $name)))
+            ->when($request->filled('featured'), fn ($q) => $q->where('is_featured', $request->boolean('featured')))
+            ->when($request->query('price') === 'free', fn ($q) => $q->where(fn ($p) => $p->whereNull('price')->orWhere('price', 0)))
+            ->when($request->query('price') === 'paid', fn ($q) => $q->where('price', '>', 0))
+            ->when($admin ? $request->query('author_id') : null, fn ($q, $id) => $q->where('created_by', $id))
+            ->when($request->query('start_date'), fn ($q, $date) => $q->whereDate('created_at', '>=', $date))
+            ->when($request->query('end_date'), fn ($q, $date) => $q->whereDate('created_at', '<=', $date))
+            ->when($request->query('exclude'), fn ($q, $id) => $q->where('id', '!=', $id));
 
-        // Filter by date range
-        if ($request->has('start_date') && $request->start_date) {
-            $query->whereDate('created_at', '>=', $request->start_date);
-        }
-        if ($request->has('end_date') && $request->end_date) {
-            $query->whereDate('created_at', '<=', $request->end_date);
-        }
+        $this->applySearch($query, $request->query('search'), ['title', 'description']);
+        $this->applySort($query, $request->query('sort'), [
+            'new' => ['created_at', 'desc'],
+            'popular' => ['views_count', 'desc'],
+            'price_asc' => ['price', 'asc'],
+            'price_desc' => ['price', 'desc'],
+            'title' => ['title', 'asc'],
+        ], 'new');
 
-        $courses = $query->orderBy('created_at', 'desc')->paginate(15);
-        return response()->json($courses);
+        return response()->json($query->paginate($this->perPage($request, $admin ? 15 : 12, 50)));
     }
 
     /**
@@ -95,8 +82,8 @@ class CourseController extends Controller
             'price' => 'required|numeric|min:0',
             'type' => 'required|string', // Will be JSON string from frontend
             'category' => 'required|string|max:255',
-            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
-            'certificate_template' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
+            'certificate_template' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             // removed max_students and duration_hours
             'requirements' => 'nullable|string',
             'learning_outcomes' => 'nullable|string',
@@ -151,7 +138,7 @@ class CourseController extends Controller
 
         // Handle image uploads
         if ($request->hasFile('featured_image')) {
-            $data['featured_image'] = $request->file('featured_image')->store('courses/images', 'public');
+            $data['featured_image'] = app(\App\Services\ImageOptimizer::class)->store($request->file('featured_image'), 'courses/images');
         }
 
         if ($request->hasFile('certificate_template')) {
@@ -178,22 +165,24 @@ class CourseController extends Controller
         return response()->json($course, 201);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show(string $id)
+    public function show(Request $request, string $id)
     {
-        $course = Course::with(['author', 'category'])->findOrFail($id);
-        
-        // Only show published courses for public access
-        if (!$course->is_published) {
-            return response()->json(['message' => 'Course not found'], 404);
+        if ($this->isAdminRequest($request)) {
+            $course = Course::with(['author:id,username,first_name,last_name,email', 'category', 'materials' => fn ($q) => $q->orderBy('sort_order'), 'tests'])
+                ->withCount('enrollments')
+                ->findOrFail($id);
+
+            return response()->json($course);
         }
-        
-        // Increment view count
+
+        $course = Course::with([self::PUBLIC_AUTHOR, 'category:id,name,slug'])
+            ->withCount('enrollments')
+            ->where('is_published', true)
+            ->findOrFail($id);
+
         $course->increment('views_count');
-        
-        return response()->json($course);
+
+        return response()->json($course->makeHidden(['zoom_link', 'certificate_template']));
     }
 
     /**
@@ -210,8 +199,8 @@ class CourseController extends Controller
             'price' => 'required|numeric|min:0',
             'type' => 'required|string', // Will be JSON string from frontend
             'category' => 'required|string|max:255',
-            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
-            'certificate_template' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
+            'certificate_template' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             // removed max_students and duration_hours
             'requirements' => 'nullable|string',
             'learning_outcomes' => 'nullable|string',
@@ -262,7 +251,7 @@ class CourseController extends Controller
             if ($course->featured_image) {
                 Storage::disk('public')->delete($course->featured_image);
             }
-            $data['featured_image'] = $request->file('featured_image')->store('courses/images', 'public');
+            $data['featured_image'] = app(\App\Services\ImageOptimizer::class)->store($request->file('featured_image'), 'courses/images');
         }
 
         if ($request->hasFile('certificate_template')) {
@@ -314,29 +303,52 @@ class CourseController extends Controller
         return response()->json(['message' => 'Course deleted successfully']);
     }
 
-    /**
-     * Get course materials
-     */
-    public function materials(string $id)
+    private function hasFullCourseAccess(Request $request, Course $course): bool
     {
-        $course = Course::findOrFail($id);
-        
-        // Only show materials for published courses for public access
-        if (!$course->is_published) {
-            return response()->json(['message' => 'Course not found'], 404);
+        if ($this->isAdminRequest($request)) {
+            return true;
         }
-        
-        $materials = $course->materials()->orderBy('sort_order')->get();
-        return response()->json($materials);
+
+        $user = $this->optionalUser($request);
+        if (!$user) {
+            return false;
+        }
+
+        return $user->isAdmin() || $course->enrollments()
+            ->where('user_id', $user->id)
+            ->where('payment_status', 'paid')
+            ->exists();
     }
 
-    /**
-     * Get course tests
-     */
-    public function tests(string $id)
+    public function materials(Request $request, string $id)
     {
         $course = Course::findOrFail($id);
-        $tests = $course->tests()->get();
+        $full = $this->hasFullCourseAccess($request, $course);
+
+        if (!$course->is_published && !$this->isAdminRequest($request)) {
+            return response()->json(['message' => 'Курс не найден'], 404);
+        }
+
+        $query = $course->materials()->orderBy('sort_order');
+        if (!$full) {
+            $query->where('is_active', true)->select('id', 'course_id', 'title', 'description', 'type', 'sort_order', 'is_required', 'is_active');
+        }
+
+        return response()->json($query->get());
+    }
+
+    public function tests(Request $request, string $id)
+    {
+        $course = Course::findOrFail($id);
+        if (!$course->is_published && !$this->isAdminRequest($request)) {
+            return response()->json(['message' => 'Курс не найден'], 404);
+        }
+
+        $tests = $course->tests()
+            ->when(!$this->isAdminRequest($request), fn ($q) => $q->where('is_active', true))
+            ->select('id', 'course_id', 'title', 'description', 'time_limit_minutes', 'passing_score', 'max_attempts', 'total_questions', 'is_active')
+            ->get();
+
         return response()->json($tests);
     }
 
@@ -398,9 +410,24 @@ class CourseController extends Controller
             $user = null;
         }
 
-        // Check if user is already enrolled
-        if ($user && $course->enrollments()->where('user_id', $user->id)->exists()) {
-            return response()->json(['message' => 'You are already enrolled in this course'], 400);
+        $existing = $course->enrollments()
+            ->where('status', '!=', 'dropped')
+            ->where(function ($query) use ($user, $request) {
+                $query->where('email', $request->email);
+                if ($user) {
+                    $query->orWhere('user_id', $user->id);
+                }
+            })
+            ->latest('enrolled_at')
+            ->first();
+
+        if ($existing) {
+            return response()->json([
+                'message' => $existing->payment_status === 'paid'
+                    ? 'Вы уже записаны на этот курс, доступ открыт в личном кабинете.'
+                    : 'Заявка на этот курс уже оформлена. Менеджер свяжется с вами для оформления договора и оплаты.',
+                'payment_status' => $existing->payment_status,
+            ], 409);
         }
 
         // Create enrollment
@@ -433,6 +460,7 @@ class CourseController extends Controller
         }
 
         $enrollment = $course->enrollments()->create($enrollmentData);
+        \App\Events\CourseEnrollmentSubmitted::dispatch($enrollment);
 
         return response()->json([
             'message' => 'Successfully enrolled in course'
@@ -449,8 +477,12 @@ class CourseController extends Controller
             return response()->json(['message' => 'Unauthorized'], 401);
         }
 
-        $enrollments = \App\Models\CourseEnrollment::with(['course.category', 'course.author'])
+        $enrollments = \App\Models\CourseEnrollment::with([
+                'course:id,title,slug,type,price,featured_image,category_id',
+                'course.category:id,name',
+            ])
             ->where('user_id', $user->id)
+            ->where('status', '!=', 'dropped')
             ->orderBy('enrolled_at', 'desc')
             ->get();
 

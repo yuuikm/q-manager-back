@@ -16,56 +16,42 @@ use Illuminate\Validation\Rule;
 
 class NewsController extends Controller
 {
-    /**
-     * Display a listing of the resource.
-     */
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     public function index(Request $request)
     {
-        $query = News::with(['author', 'comments', 'likes', 'category']);
+        $admin = $this->isAdminRequest($request);
+        $columns = ['id', 'title', 'slug', 'description', 'image_path', 'featured_image', 'video_link', 'is_published', 'is_featured',
+            'published_at', 'views_count', 'created_by', 'category_id', 'created_at', 'updated_at'];
 
-        // For public access, only show published news by default
-        if (!$request->has('published')) {
-            $query->where('is_published', true);
-        } else {
+        $query = News::query()
+            ->select($columns)
+            ->with([self::PUBLIC_AUTHOR, 'category:id,name,slug'])
+            ->withCount(['comments', 'likes']);
+
+        if ($admin && $request->filled('published')) {
             $query->where('is_published', $request->boolean('published'));
+        } elseif (!$admin) {
+            $query->where('is_published', true);
         }
 
-        // Filter by featured status
-        if ($request->has('featured')) {
-            $query->where('is_featured', $request->boolean('featured'));
-        }
+        $query
+            ->when($request->filled('featured'), fn ($q) => $q->where('is_featured', $request->boolean('featured')))
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->when($request->query('category'), fn ($q, $name) => $q->whereHas('category', fn ($c) => $c->where('name', $name)->orWhere('slug', $name)))
+            ->when($admin ? $request->query('author_id') : null, fn ($q, $id) => $q->where('created_by', $id))
+            ->when($request->query('start_date'), fn ($q, $date) => $q->whereDate('created_at', '>=', $date))
+            ->when($request->query('end_date'), fn ($q, $date) => $q->whereDate('created_at', '<=', $date))
+            ->when($request->query('exclude'), fn ($q, $id) => $q->where('id', '!=', $id));
 
-        // Filter by category
-        if ($request->has('category')) {
-            $query->whereHas('category', function($q) use ($request) {
-                $q->where('name', $request->get('category'));
-            });
-        }
+        $this->applySearch($query, $request->query('search'), ['title', 'description']);
+        $this->applySort($query, $request->query('sort'), [
+            'new' => ['created_at', 'desc'],
+            'old' => ['created_at', 'asc'],
+            'popular' => ['views_count', 'desc'],
+        ], 'new');
 
-        // Search by title or description
-        if ($request->has('search')) {
-            $search = $request->get('search');
-            $query->where(function($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                  ->orWhere('description', 'like', "%{$search}%");
-            });
-        }
-
-        // Filter by author
-        if ($request->has('author_id') && $request->author_id) {
-            $query->where('created_by', $request->author_id);
-        }
-
-        // Filter by date range
-        if ($request->has('start_date') && $request->start_date) {
-            $query->whereDate('created_at', '>=', $request->start_date);
-        }
-        if ($request->has('end_date') && $request->end_date) {
-            $query->whereDate('created_at', '<=', $request->end_date);
-        }
-
-        $news = $query->orderBy('created_at', 'desc')->paginate(15);
-        return response()->json($news);
+        return response()->json($query->paginate($this->perPage($request, $admin ? 15 : 12, 50)));
     }
 
     /**
@@ -86,8 +72,8 @@ class NewsController extends Controller
             'video_link' => 'nullable|url|max:500',
             'content' => 'nullable|string',
             'category' => 'nullable|string|max:255',
-            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
-            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
+            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             'is_published' => 'boolean',
             'is_featured' => 'boolean',
             'published_at' => 'nullable|date',
@@ -118,11 +104,11 @@ class NewsController extends Controller
 
         // Handle image upload
         if ($request->hasFile('image')) {
-            $data['image_path'] = $request->file('image')->store('news/images', 'public');
+            $data['image_path'] = app(\App\Services\ImageOptimizer::class)->store($request->file('image'), 'news/images');
         }
 
         if ($request->hasFile('featured_image')) {
-            $data['featured_image'] = $request->file('featured_image')->store('news/featured', 'public');
+            $data['featured_image'] = app(\App\Services\ImageOptimizer::class)->store($request->file('featured_image'), 'news/featured');
         }
 
         // Handle category if provided
@@ -148,21 +134,18 @@ class NewsController extends Controller
         return response()->json($news, 201);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show(string $id)
+    public function show(Request $request, string $id)
     {
-        $news = News::with(['author', 'category'])->findOrFail($id);
-        
-        // Only show published news for public access
-        if (!$news->is_published) {
-            return response()->json(['message' => 'News not found'], 404);
+        $admin = $this->isAdminRequest($request);
+        $news = News::with([$admin ? 'author:id,username,first_name,last_name,email' : self::PUBLIC_AUTHOR, 'category:id,name,slug'])->findOrFail($id);
+
+        if (!$admin) {
+            if (!$news->is_published) {
+                return response()->json(['message' => 'Новость не найдена'], 404);
+            }
+            $news->increment('views_count');
         }
-        
-        // Increment view count
-        $news->increment('views_count');
-        
+
         return response()->json($news);
     }
 
@@ -179,8 +162,8 @@ class NewsController extends Controller
             'video_link' => 'nullable|url|max:500',
             'content' => 'nullable|string',
             'category' => 'nullable|string|max:255',
-            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
-            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
+            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
+            'featured_image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             'is_published' => 'boolean',
             'is_featured' => 'boolean',
             'published_at' => 'nullable|date',
@@ -206,7 +189,7 @@ class NewsController extends Controller
             if ($news->image_path) {
                 Storage::disk('public')->delete($news->image_path);
             }
-            $data['image_path'] = $request->file('image')->store('news/images', 'public');
+            $data['image_path'] = app(\App\Services\ImageOptimizer::class)->store($request->file('image'), 'news/images');
         }
 
         if ($request->hasFile('featured_image')) {
@@ -214,7 +197,7 @@ class NewsController extends Controller
             if ($news->featured_image) {
                 Storage::disk('public')->delete($news->featured_image);
             }
-            $data['featured_image'] = $request->file('featured_image')->store('news/featured', 'public');
+            $data['featured_image'] = app(\App\Services\ImageOptimizer::class)->store($request->file('featured_image'), 'news/featured');
         }
 
         // Handle category if provided

@@ -146,7 +146,7 @@ class DocumentSubcategoryController extends Controller
      */
     public function publicIndex()
     {
-        $subcategories = DocumentSubcategory::with('category')
+        $subcategories = DocumentSubcategory::with('category:id,name')
             ->where('is_active', true)
             ->withCount(['documents' => function ($query) {
                 $query->where('is_active', true);
@@ -163,7 +163,8 @@ class DocumentSubcategoryController extends Controller
      */
     public function showBySlug($slug)
     {
-        $subcategory = DocumentSubcategory::with('category')
+        $subcategory = DocumentSubcategory::with('category:id,name')
+            ->withCount(['documents' => fn ($q) => $q->where('is_active', true)])
             ->where('slug', $slug)
             ->where('is_active', true)
             ->firstOrFail();

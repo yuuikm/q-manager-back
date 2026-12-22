@@ -13,6 +13,9 @@ class Lead extends Model
     protected $table = 'leads';
 
     protected $fillable = [
+        'type',
+        'context',
+        'consent_at',
         'name',
         'phone',
         'email',
@@ -26,6 +29,7 @@ class Lead extends Model
 
     protected $casts = [
         'is_faq_added' => 'boolean',
+        'consent_at' => 'datetime',
     ];
 
     /**

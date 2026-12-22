@@ -37,7 +37,11 @@ Route::get('/faqs', [FaqController::class, 'index']);
 Route::get('/faqs/{id}', [FaqController::class, 'show']);
 
 // Public document routes
+Route::get('/seo/page', [\App\Http\Controllers\Api\SeoController::class, 'page']);
+Route::get('/seo/sitemap.xml', [\App\Http\Controllers\Api\SeoController::class, 'sitemap']);
 Route::get('/documents', [AdminController::class, 'getPublicDocuments']);
+Route::get('/documents/catalog', [AdminController::class, 'getDocumentsCatalog']);
+Route::get('/documents/types', [AdminController::class, 'getDocumentTypes']);
 Route::get('/documents/{id}', [AdminController::class, 'getPublicDocument']);
 Route::get('/documents/{id}/preview', [AdminController::class, 'previewDocument']);
 Route::get('/categories', [AdminController::class, 'getCategories']);
@@ -101,6 +105,8 @@ Route::middleware(['token.auth'])->group(function () {
 
 // Admin-only routes (require admin privileges)
 Route::middleware(['token.auth', 'admin.auth'])->prefix('admin')->group(function () {
+    Route::get('notifications/status', [\App\Http\Controllers\Api\NotificationController::class, 'status']);
+    Route::post('notifications/test', [\App\Http\Controllers\Api\NotificationController::class, 'test']);
     // Document management
     Route::post('/documents', [AdminController::class, 'uploadDocument']);
     Route::get('/documents', [AdminController::class, 'getDocuments']);

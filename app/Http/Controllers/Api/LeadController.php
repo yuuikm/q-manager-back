@@ -9,63 +9,69 @@ use Illuminate\Http\Request;
 
 class LeadController extends Controller
 {
-    /**
-     * Store a newly created lead from the front chat / FAQ bot (Public).
-     */
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     public function store(Request $request)
     {
+        $type = $request->input('type', $request->input('source') === 'chat_faq' || !$request->has('source') ? 'question' : 'request');
+        $request->merge(['type' => $type]);
+
         $validated = $request->validate([
+            'type'     => 'required|string|in:question,request',
             'phone'    => 'required|string|max:50',
-            'question' => 'required|string|max:2000',
+            'question' => 'required_if:type,question|nullable|string|max:2000',
             'email'    => 'nullable|email|max:100',
             'name'     => 'nullable|string|max:100',
+            'context'  => 'nullable|string|max:255',
             'source'   => 'nullable|string|max:50',
+            'consent'  => 'required_if:type,request|accepted_if:type,request',
+        ], [
+            'consent.required_if' => 'Необходимо согласие на сбор и обработку персональных данных',
+            'consent.accepted_if' => 'Необходимо согласие на сбор и обработку персональных данных',
+            'phone.required'      => 'Укажите телефон для связи',
         ]);
 
         $lead = Lead::create([
-            'name'     => $validated['name'] ?? null,
-            'phone'    => $validated['phone'],
-            'email'    => $validated['email'] ?? null,
-            'question' => $validated['question'],
-            'source'   => $validated['source'] ?? 'chat_faq',
-            'status'   => 'new',
+            'type'       => $validated['type'],
+            'name'       => $validated['name'] ?? null,
+            'phone'      => $validated['phone'],
+            'email'      => $validated['email'] ?? null,
+            'question'   => $validated['question'] ?? null,
+            'context'    => $validated['context'] ?? null,
+            'source'     => $validated['source'] ?? ($validated['type'] === 'question' ? 'chat_faq' : 'site_form'),
+            'consent_at' => $request->boolean('consent') ? now() : null,
+            'status'     => 'new',
         ]);
 
+        \App\Events\LeadSubmitted::dispatch($lead);
+
         return response()->json([
-            'message' => 'Ваш вопрос и контактные данные успешно приняты. Наш менеджер свяжется с вами!',
+            'message' => 'Заявка принята. Наш менеджер свяжется с вами!',
             'lead'    => $lead,
         ], 201);
     }
 
-    /**
-     * Admin: Display a listing of leads with filters.
-     */
     public function index(Request $request)
     {
-        $query = Lead::with('faq:id,question');
+        $query = Lead::with('faq:id,question')
+            ->when($request->query('type'), fn ($q, $type) => $q->where('type', $type))
+            ->when($request->query('status'), fn ($q, $status) => $q->where('status', $status))
+            ->when($request->query('source'), fn ($q, $source) => $q->where('source', $source))
+            ->when($request->filled('is_faq_added'), fn ($q) => $q->where('is_faq_added', $request->boolean('is_faq_added')))
+            ->when($request->query('start_date'), fn ($q, $date) => $q->whereDate('created_at', '>=', $date))
+            ->when($request->query('end_date'), fn ($q, $date) => $q->whereDate('created_at', '<=', $date));
 
-        if ($request->has('status') && !empty($request->status)) {
-            $query->where('status', $request->status);
-        }
+        $this->applySearch($query, $request->query('search'), ['phone', 'email', 'name', 'question', 'notes', 'context']);
+        $leads = $query->orderByDesc('created_at')->orderByDesc('id')->paginate($this->perPage($request, 20));
 
-        if ($request->has('is_faq_added') && $request->is_faq_added !== '') {
-            $query->where('is_faq_added', $request->boolean('is_faq_added'));
-        }
+        $counts = Lead::query()
+            ->selectRaw('type, status, COUNT(*) as total')
+            ->groupBy('type', 'status')
+            ->get()
+            ->groupBy('type')
+            ->map(fn ($rows) => ['all' => $rows->sum('total')] + $rows->pluck('total', 'status')->map(fn ($v) => (int) $v)->all());
 
-        if ($request->has('search') && !empty($request->search)) {
-            $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('phone', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('name', 'like', "%{$search}%")
-                  ->orWhere('question', 'like', "%{$search}%")
-                  ->orWhere('notes', 'like', "%{$search}%");
-            });
-        }
-
-        $leads = $query->orderBy('created_at', 'desc')->get();
-
-        return response()->json($leads);
+        return response()->json(array_merge($leads->toArray(), ['counts' => $counts]));
     }
 
     /**

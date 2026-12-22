@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Hash;
 
 class UserController extends Controller
 {
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     /**
      * Display a listing of users
      */
@@ -26,7 +28,7 @@ class UserController extends Controller
             });
         }
 
-        return $query->orderBy('created_at', 'desc')->paginate(15);
+        return $query->orderBy('created_at', 'desc')->paginate($this->perPage($request, 15));
     }
 
     /**

@@ -17,35 +17,142 @@ use App\Models\User;
 
 class AdminController extends Controller
 {
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
+    private const PUBLIC_DOCUMENT_COLUMNS = [
+        'id', 'title', 'description', 'price', 'file_name', 'file_type', 'file_size', 'preview_file_path',
+        'document_type', 'buy_number', 'category_id', 'subcategory_id', 'created_at', 'updated_at',
+    ];
+
+    private function presentPublicDocument(Document $document): Document
+    {
+        $document->setAttribute('has_preview', !empty($document->preview_file_path));
+        return $document->makeHidden(['preview_file_path']);
+    }
+
+    private function publicDocumentsQuery(Request $request)
+    {
+        $query = Document::query()
+            ->select(self::PUBLIC_DOCUMENT_COLUMNS)
+            ->with(['category:id,name', 'subcategory:id,name,slug'])
+            ->where('is_active', true)
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->when($request->query('category'), fn ($q, $name) => $q->whereHas('category', fn ($c) => $c->where('name', $name)))
+            ->when($request->query('subcategory_id'), fn ($q, $id) => $q->where('subcategory_id', $id))
+            ->when($request->query('subcategory'), fn ($q, $slug) => $q->whereHas('subcategory', fn ($c) => $c->where('slug', $slug)))
+            ->when($request->query('document_type'), fn ($q, $type) => $q->where('document_type', $type))
+            ->when($request->query('price') === 'free', fn ($q) => $q->where(fn ($p) => $p->whereNull('price')->orWhere('price', 0)))
+            ->when($request->query('price') === 'paid', fn ($q) => $q->where('price', '>', 0));
+
+        $this->applySearch($query, $request->query('search'), ['title', 'description', 'document_type']);
+
+        return $this->applySort($query, $request->query('sort'), [
+            'new' => ['created_at', 'desc'],
+            'popular' => ['buy_number', 'desc'],
+            'price_asc' => ['price', 'asc'],
+            'price_desc' => ['price', 'desc'],
+            'title' => ['title', 'asc'],
+            'type' => ['document_type', 'asc'],
+        ], 'new');
+    }
+
     public function getPublicDocument($id)
     {
-        $document = Document::with(['creator', 'category', 'subcategory'])
+        $document = Document::select(self::PUBLIC_DOCUMENT_COLUMNS)
+            ->with(['category:id,name', 'subcategory:id,name,slug'])
             ->where('is_active', true)
             ->findOrFail($id);
-        
-        return response()->json($document);
+
+        return response()->json($this->presentPublicDocument($document));
     }
 
     public function getPublicDocuments(Request $request)
     {
-        $documents = Document::with(['creator', 'category', 'subcategory'])
-            ->where('is_active', true)
-            ->when($request->category, function ($query, $category) {
-                return $query->whereHas('category', function($q) use ($category) {
-                    $q->where('name', $category);
-                });
-            })
-            ->when($request->subcategory_id, function ($query, $subcategoryId) {
-                return $query->where('subcategory_id', $subcategoryId);
-            })
-            ->when($request->search, function ($query, $search) {
-                return $query->where('title', 'like', "%{$search}%")
-                    ->orWhere('description', 'like', "%{$search}%");
-            })
-            ->orderBy('created_at', 'desc')
-            ->paginate(12);
+        $documents = $this->publicDocumentsQuery($request)->paginate($this->perPage($request, 12, 50));
+        $documents->getCollection()->each(fn ($document) => $this->presentPublicDocument($document));
 
         return response()->json($documents);
+    }
+
+    public function getDocumentTypes(Request $request)
+    {
+        $types = Document::where('is_active', true)
+            ->whereNotNull('document_type')
+            ->where('document_type', '!=', '')
+            ->when($request->query('subcategory_id'), fn ($q, $id) => $q->where('subcategory_id', $id))
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->selectRaw('document_type, COUNT(*) as documents_count')
+            ->groupBy('document_type')
+            ->orderBy('document_type')
+            ->get();
+
+        return response()->json($types);
+    }
+
+    public function getDocumentsCatalog(Request $request)
+    {
+        $limit = max(1, min((int) $request->query('documents_limit', 4), 12));
+
+        $categories = DocumentCategory::select('id', 'name')
+            ->withCount(['documents as documents_count' => fn ($q) => $q->where('is_active', true)])
+            ->orderBy('name')
+            ->get()
+            ->filter(fn ($category) => $category->documents_count > 0)
+            ->values();
+
+        $subcategories = DocumentSubcategory::select('id', 'name', 'slug', 'description', 'category_id', 'sort_order')
+            ->where('is_active', true)
+            ->whereIn('category_id', $categories->pluck('id'))
+            ->withCount(['documents as documents_count' => fn ($q) => $q->where('is_active', true)])
+            ->orderBy('sort_order')
+            ->orderBy('name')
+            ->get()
+            ->filter(fn ($subcategory) => $subcategory->documents_count > 0)
+            ->groupBy('category_id');
+
+        $topDocuments = function ($scope) use ($limit) {
+            return Document::select('id', 'title', 'price', 'category_id', 'subcategory_id')
+                ->where('is_active', true)
+                ->where($scope)
+                ->orderByDesc('buy_number')
+                ->orderByDesc('created_at')
+                ->limit($limit)
+                ->get()
+                ->makeHidden(['category_id', 'subcategory_id']);
+        };
+
+        $result = $categories->map(function ($category) use ($subcategories, $topDocuments) {
+            $groups = ($subcategories[$category->id] ?? collect())->map(fn ($subcategory) => [
+                'id' => $subcategory->id,
+                'name' => $subcategory->name,
+                'slug' => $subcategory->slug,
+                'description' => $subcategory->description,
+                'documents_count' => $subcategory->documents_count,
+                'documents' => $topDocuments(fn ($q) => $q->where('subcategory_id', $subcategory->id)),
+            ])->values();
+
+            $looseCount = Document::where('is_active', true)
+                ->where('category_id', $category->id)
+                ->where(fn ($q) => $q->whereNull('subcategory_id')->orWhereNotIn('subcategory_id', $groups->pluck('id')))
+                ->count();
+
+            return [
+                'id' => $category->id,
+                'name' => $category->name,
+                'documents_count' => $category->documents_count,
+                'subcategories' => $groups,
+                'other' => $looseCount > 0 ? [
+                    'documents_count' => $looseCount,
+                    'documents' => $topDocuments(fn ($q) => $q->where('category_id', $category->id)
+                        ->where(fn ($s) => $s->whereNull('subcategory_id')->orWhereNotIn('subcategory_id', $groups->pluck('id')))),
+                ] : null,
+            ];
+        });
+
+        return response()->json([
+            'documents_total' => $categories->sum('documents_count'),
+            'categories' => $result,
+        ]);
     }
 
     public function getCategories()
@@ -212,29 +319,26 @@ class AdminController extends Controller
 
     public function getDocuments(Request $request)
     {
-        $documents = Document::with(['creator', 'category', 'subcategory'])
-            ->when($request->category, function ($query, $category) {
-                return $query->whereHas('category', function($q) use ($category) {
-                    $q->where('name', $category);
-                });
-            })
-            ->when($request->search, function ($query, $search) {
-                return $query->where('title', 'like', "%{$search}%")
-                    ->orWhere('description', 'like', "%{$search}%");
-            })
-            ->when($request->author_id, function ($query, $authorId) {
-                return $query->where('created_by', $authorId);
-            })
-            ->when($request->start_date, function ($query, $startDate) {
-                return $query->whereDate('created_at', '>=', $startDate);
-            })
-            ->when($request->end_date, function ($query, $endDate) {
-                return $query->whereDate('created_at', '<=', $endDate);
-            })
-            ->orderBy('created_at', 'desc')
-            ->paginate(10);
+        $query = Document::query()
+            ->with(['creator:id,username,first_name,last_name', 'category:id,name', 'subcategory:id,name,slug'])
+            ->when($request->query('category_id'), fn ($q, $id) => $q->where('category_id', $id))
+            ->when($request->query('category'), fn ($q, $name) => $q->whereHas('category', fn ($c) => $c->where('name', $name)))
+            ->when($request->query('subcategory_id'), fn ($q, $id) => $q->where('subcategory_id', $id))
+            ->when($request->query('document_type'), fn ($q, $type) => $q->where('document_type', $type))
+            ->when($request->filled('is_active'), fn ($q) => $q->where('is_active', $request->boolean('is_active')))
+            ->when($request->query('author_id'), fn ($q, $id) => $q->where('created_by', $id))
+            ->when($request->query('start_date'), fn ($q, $date) => $q->whereDate('created_at', '>=', $date))
+            ->when($request->query('end_date'), fn ($q, $date) => $q->whereDate('created_at', '<=', $date));
 
-        return response()->json($documents);
+        $this->applySearch($query, $request->query('search'), ['title', 'description', 'file_name']);
+        $this->applySort($query, $request->query('sort'), [
+            'new' => ['created_at', 'desc'],
+            'old' => ['created_at', 'asc'],
+            'popular' => ['buy_number', 'desc'],
+            'title' => ['title', 'asc'],
+        ], 'new');
+
+        return response()->json($query->paginate($this->perPage($request, 15)));
     }
 
     public function updateDocument(Request $request, $id)
@@ -570,9 +674,24 @@ class AdminController extends Controller
             return response()->json(['message' => 'Document not available for purchase'], 404);
         }
 
-        // Check if user already purchased this document (if authenticated)
-        if ($user && $document->isPurchasedBy($user->id)) {
-            return response()->json(['message' => 'Document already purchased'], 400);
+        $existing = \App\Models\DocumentPurchase::where('document_id', $document->id)
+            ->whereNotIn('status', ['failed', 'refunded'])
+            ->where(function ($query) use ($user, $request) {
+                $query->where('email', $request->email);
+                if ($user) {
+                    $query->orWhere('user_id', $user->id);
+                }
+            })
+            ->latest()
+            ->first();
+
+        if ($existing) {
+            return response()->json([
+                'message' => $existing->payment_status === 'paid'
+                    ? 'Документ уже куплен, он доступен для скачивания в личном кабинете.'
+                    : 'Заказ на этот документ уже оформлен. Менеджер свяжется с вами для оплаты.',
+                'payment_status' => $existing->payment_status,
+            ], 409);
         }
 
         // Create purchase record
@@ -606,6 +725,7 @@ class AdminController extends Controller
         }
 
         $purchase = \App\Models\DocumentPurchase::create($purchaseData);
+        \App\Events\DocumentPurchaseSubmitted::dispatch($purchase);
 
         // Update buy count
         $document->increment('buy_number');
@@ -624,14 +744,17 @@ class AdminController extends Controller
             return response()->json(['message' => 'Authentication required'], 401);
         }
 
-        $purchases = \App\Models\DocumentPurchase::with(['document.category'])
+        $purchases = \App\Models\DocumentPurchase::with([
+                'document:id,title,price,file_name,file_type,file_size,category_id,subcategory_id',
+                'document.category:id,name',
+            ])
             ->where('user_id', $user->id)
+            ->whereNotIn('status', ['failed', 'refunded'])
             ->orderBy('created_at', 'desc')
             ->get();
 
         return response()->json([
             'purchases' => $purchases,
-            'user' => $user
         ]);
     }
 }

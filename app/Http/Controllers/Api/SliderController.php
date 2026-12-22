@@ -10,6 +10,8 @@ use Illuminate\Support\Facades\Storage;
 
 class SliderController extends Controller
 {
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     /**
      * Public index - only active slides
      */
@@ -38,7 +40,7 @@ class SliderController extends Controller
 
         $sliders = $query->orderBy('order', 'asc')
             ->orderBy('created_at', 'desc')
-            ->paginate(15);
+            ->paginate($this->perPage($request, 15));
         return response()->json($sliders);
     }
 
@@ -50,7 +52,7 @@ class SliderController extends Controller
         $request->validate([
             'title' => 'nullable|string|max:255',
             'description' => 'nullable|string',
-            'image' => 'required|image|mimes:jpeg,png,jpg,gif|max:5120',
+            'image' => 'required|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             'link_url' => 'nullable|string|max:500',
             'order' => 'nullable|integer',
             'is_active' => 'boolean',
@@ -69,7 +71,7 @@ class SliderController extends Controller
         $data['is_active'] = $request->has('is_active') ? $request->boolean('is_active') : true;
 
         if ($request->hasFile('image')) {
-            $data['image_path'] = $request->file('image')->store('sliders', 'public');
+            $data['image_path'] = app(\App\Services\ImageOptimizer::class)->store($request->file('image'), 'sliders');
         }
 
         $slider = Slider::create($data);
@@ -95,7 +97,7 @@ class SliderController extends Controller
         $request->validate([
             'title' => 'nullable|string|max:255',
             'description' => 'nullable|string',
-            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:5120',
+            'image' => 'nullable|image|mimes:jpeg,png,jpg,gif,webp|max:10240',
             'link_url' => 'nullable|string|max:500',
             'order' => 'nullable|integer',
             'is_active' => 'boolean',
@@ -111,7 +113,7 @@ class SliderController extends Controller
             if ($slider->image_path) {
                 Storage::disk('public')->delete($slider->image_path);
             }
-            $data['image_path'] = $request->file('image')->store('sliders', 'public');
+            $data['image_path'] = app(\App\Services\ImageOptimizer::class)->store($request->file('image'), 'sliders');
         }
 
         $slider->update($data);

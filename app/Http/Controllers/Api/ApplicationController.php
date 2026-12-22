@@ -7,160 +7,80 @@ use App\Models\DocumentPurchase;
 use App\Models\CourseEnrollment;
 use App\Models\Lead;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class ApplicationController extends Controller
 {
-    /**
-     * Get all applications (document purchases + course enrollments)
-     */
+    use \App\Http\Controllers\Concerns\ListsRecords;
+
     public function index(Request $request)
     {
-        $statusFilter = $request->get('payment_status');
-        $typeFilter = $request->get('type'); // 'course' or 'document'
-        $search = $request->get('search');
+        $type = $request->query('type');
+        $status = $request->query('payment_status');
+        $search = trim((string) $request->query('search'));
 
-        $applications = [];
-
-        // Get document purchases
-        if (!$typeFilter || $typeFilter === 'document') {
-            $docQuery = DocumentPurchase::with(['document.category', 'user']);
-
-            if ($statusFilter) {
-                $docQuery->where('payment_status', $statusFilter);
+        $like = function ($query, array $columns) use ($search) {
+            if ($search === '') {
+                return $query;
             }
+            return $query->where(function ($q) use ($columns, $search) {
+                foreach ($columns as $column) {
+                    $q->orWhere($column, 'like', "%{$search}%");
+                }
+            });
+        };
 
-            if ($search) {
-                $docQuery->where(function ($q) use ($search) {
-                    $q->where('first_name', 'like', "%{$search}%")
-                      ->orWhere('last_name', 'like', "%{$search}%")
-                      ->orWhere('email', 'like', "%{$search}%")
-                      ->orWhere('phone', 'like', "%{$search}%")
-                      ->orWhereHas('document', function ($dq) use ($search) {
-                          $dq->where('title', 'like', "%{$search}%");
-                      });
-                });
-            }
+        $documents = DB::table('document_purchases as p')
+            ->leftJoin('documents as d', 'd.id', '=', 'p.document_id')
+            ->selectRaw("p.id, 'document' as type, p.document_id as item_id, COALESCE(d.title, 'Удалённый документ') as item_title,
+                p.first_name, p.last_name, p.phone, p.email, p.company, p.notes, p.price_paid as price,
+                COALESCE(p.payment_status, 'created') as payment_status, p.user_id, p.created_at")
+            ->when($status, fn ($q) => $q->where('p.payment_status', $status));
+        $like($documents, ['p.first_name', 'p.last_name', 'p.email', 'p.phone', 'd.title']);
 
-            $docPurchases = $docQuery->orderBy('created_at', 'desc')->get();
+        $courses = DB::table('course_enrollments as e')
+            ->leftJoin('courses as c', 'c.id', '=', 'e.course_id')
+            ->selectRaw("e.id, 'course' as type, e.course_id as item_id, COALESCE(c.title, 'Удалённый курс') as item_title,
+                e.first_name, e.last_name, e.phone, e.email, e.company, e.notes, COALESCE(c.price, 0) as price,
+                COALESCE(e.payment_status, 'created') as payment_status, e.user_id, e.created_at")
+            ->when($status, fn ($q) => $q->where('e.payment_status', $status));
+        $like($courses, ['e.first_name', 'e.last_name', 'e.email', 'e.phone', 'c.title']);
 
-            foreach ($docPurchases as $purchase) {
-                $applications[] = [
-                    'id' => $purchase->id,
-                    'type' => 'document',
-                    'item_title' => $purchase->document ? $purchase->document->title : 'Удалённый документ',
-                    'item_id' => $purchase->document_id,
-                    'first_name' => $purchase->first_name,
-                    'last_name' => $purchase->last_name,
-                    'phone' => $purchase->phone,
-                    'email' => $purchase->email,
-                    'company' => $purchase->company,
-                    'notes' => $purchase->notes,
-                    'price' => $purchase->price_paid,
-                    'payment_status' => $purchase->payment_status ?? 'created',
-                    'created_at' => $purchase->created_at,
-                    'user' => $purchase->user ? [
-                        'id' => $purchase->user->id,
-                        'username' => $purchase->user->username,
-                        'email' => $purchase->user->email,
-                    ] : null,
-                ];
-            }
+        $parts = collect(['document' => $documents, 'course' => $courses])
+            ->when($type, fn ($all) => $all->only([$type]))
+            ->values();
+
+        if ($parts->isEmpty()) {
+            return response()->json(['data' => [], 'current_page' => 1, 'last_page' => 1, 'per_page' => $this->perPage($request, 20), 'total' => 0]);
         }
 
-        // Get course enrollments
-        if (!$typeFilter || $typeFilter === 'course') {
-            $courseQuery = CourseEnrollment::with(['course.category', 'user']);
-
-            if ($statusFilter) {
-                $courseQuery->where('payment_status', $statusFilter);
-            }
-
-            if ($search) {
-                $courseQuery->where(function ($q) use ($search) {
-                    $q->where('first_name', 'like', "%{$search}%")
-                      ->orWhere('last_name', 'like', "%{$search}%")
-                      ->orWhere('email', 'like', "%{$search}%")
-                      ->orWhere('phone', 'like', "%{$search}%")
-                      ->orWhereHas('course', function ($cq) use ($search) {
-                          $cq->where('title', 'like', "%{$search}%");
-                      });
-                });
-            }
-
-            $courseEnrollments = $courseQuery->orderBy('created_at', 'desc')->get();
-
-            foreach ($courseEnrollments as $enrollment) {
-                $applications[] = [
-                    'id' => $enrollment->id,
-                    'type' => 'course',
-                    'item_title' => $enrollment->course ? $enrollment->course->title : 'Удалённый курс',
-                    'item_id' => $enrollment->course_id,
-                    'first_name' => $enrollment->first_name,
-                    'last_name' => $enrollment->last_name,
-                    'phone' => $enrollment->phone,
-                    'email' => $enrollment->email,
-                    'company' => $enrollment->company,
-                    'notes' => $enrollment->notes,
-                    'price' => $enrollment->course ? $enrollment->course->price : 0,
-                    'payment_status' => $enrollment->payment_status ?? 'created',
-                    'created_at' => $enrollment->created_at,
-                    'user' => $enrollment->user ? [
-                        'id' => $enrollment->user->id,
-                        'username' => $enrollment->user->username,
-                        'email' => $enrollment->user->email,
-                    ] : null,
-                ];
-            }
+        $union = $parts->shift();
+        foreach ($parts as $part) {
+            $union->unionAll($part);
         }
 
-        // Get leads / chat questions
-        if (!$typeFilter || $typeFilter === 'lead') {
-            $leadQuery = Lead::query();
+        $applications = DB::query()
+            ->fromSub($union, 'applications')
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
+            ->paginate($this->perPage($request, 20));
 
-            if ($statusFilter) {
-                $leadQuery->where('status', $statusFilter);
-            }
+        $users = \App\Models\User::whereIn('id', collect($applications->items())->pluck('user_id')->filter()->unique())
+            ->get(['id', 'username', 'email'])
+            ->keyBy('id');
 
-            if ($search) {
-                $leadQuery->where(function ($q) use ($search) {
-                    $q->where('phone', 'like', "%{$search}%")
-                      ->orWhere('email', 'like', "%{$search}%")
-                      ->orWhere('name', 'like', "%{$search}%")
-                      ->orWhere('question', 'like', "%{$search}%");
-                });
-            }
-
-            $leads = $leadQuery->orderBy('created_at', 'desc')->get();
-
-            foreach ($leads as $lead) {
-                $applications[] = [
-                    'id' => $lead->id,
-                    'type' => 'lead',
-                    'item_title' => 'Вопрос из чата / Лид: ' . \Illuminate\Support\Str::limit($lead->question, 45),
-                    'item_id' => $lead->id,
-                    'first_name' => $lead->name ?: 'Посетитель чата',
-                    'last_name' => '',
-                    'phone' => $lead->phone,
-                    'email' => $lead->email ?: '',
-                    'company' => null,
-                    'notes' => $lead->question,
-                    'price' => 0,
-                    'payment_status' => $lead->status, // new, in_progress, contacted, closed
-                    'created_at' => $lead->created_at,
-                    'user' => null,
-                ];
-            }
-        }
-
-        // Sort all by created_at desc
-        usort($applications, function ($a, $b) {
-            return strtotime($b['created_at']) - strtotime($a['created_at']);
+        $applications->getCollection()->transform(function ($row) use ($users) {
+            $row->user = $row->user_id && isset($users[$row->user_id]) ? $users[$row->user_id] : null;
+            unset($row->user_id);
+            return $row;
         });
 
-        return response()->json([
-            'applications' => $applications,
-            'total' => count($applications),
-        ]);
+        $counts = [
+            'document' => DocumentPurchase::selectRaw("COALESCE(payment_status, 'created') as status, COUNT(*) as total")->groupByRaw("COALESCE(payment_status, 'created')")->pluck('total', 'status'),
+            'course' => CourseEnrollment::selectRaw("COALESCE(payment_status, 'created') as status, COUNT(*) as total")->groupByRaw("COALESCE(payment_status, 'created')")->pluck('total', 'status'),
+        ];
+
+        return response()->json(array_merge($applications->toArray(), ['counts' => $counts]));
     }
 
     /**

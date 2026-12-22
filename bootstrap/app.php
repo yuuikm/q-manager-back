@@ -24,6 +24,7 @@ return Application::configure(basePath: dirname(__DIR__))
         
         $middleware->api(append: [
             \App\Http\Middleware\Cors::class,
+            \App\Http\Middleware\CompactJson::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
